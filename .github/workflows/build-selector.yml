@@ -1,0 +1,25 @@
+name: build-selector
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build bare-metal AArch64 selector
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm make
+          make -C . selector LLVM_BIN=/usr/bin AARCH64_CC=clang
+          ls -l firmware/selector/build/selector.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selector
+          path: firmware/selector/build/selector.bin
+          if-no-files-found: error
+          retention-days: 1
