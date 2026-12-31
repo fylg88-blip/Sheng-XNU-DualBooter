@@ -125,7 +125,8 @@ def patch_root_layout_text(text: str) -> str:
 
 
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
-                *, output: dict | None = None) -> dict:
+                *, userdata_first_lba: int | None = None, userdata_last_lba: int | None = None,
+                output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
     board_path = device_dir / "board.toml"
     root_layout_path = device_dir / "drivers/ShengUfs/RootLayout.h"
@@ -141,6 +142,15 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     userdata = board.get("userdata")
     if not isinstance(userdata, dict):
         raise PatchError("board.toml has no [userdata] section")
+    userdata = dict(userdata)
+    if (userdata_first_lba is None) != (userdata_last_lba is None):
+        raise PatchError("supply both --userdata-first-lba and --userdata-last-lba, or neither")
+    if userdata_first_lba is not None:
+        if (userdata_first_lba < 0 or userdata_last_lba is None
+                or userdata_last_lba <= userdata_first_lba):
+            raise PatchError("invalid override userdata LBA range")
+        userdata["first_lba"] = userdata_first_lba
+        userdata["last_lba"] = userdata_last_lba
 
     geometry = compute_geometry(userdata, partition_gib)
     if data_gib is None:
@@ -188,6 +198,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         "device_dir": str(device_dir),
         "partition_gib": partition_gib,
         "data_gib": data_gib,
+        "geometry_overridden": userdata_first_lba is not None,
         **geometry,
     }
 
@@ -205,12 +216,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--partition-gib", type=int, required=True, help="new unixnu GPT partition size in GiB")
     ap.add_argument("--data-gib", type=int, default=None,
                     help=f"Data seed size in GiB (default: partition - {ROOT_RESERVE_GIB})")
+    ap.add_argument("--userdata-first-lba", type=int,
+                    help="actual device userdata first LBA (overrides board.toml; use with --userdata-last-lba)")
+    ap.add_argument("--userdata-last-lba", type=int,
+                    help="actual device userdata last LBA (required for 1 TB and other non-default layouts)")
     ap.add_argument("--report", type=Path, help="write patch report JSON here")
     ap.add_argument("--github-output", type=Path, help="append key=value workflow outputs to this file")
     args = ap.parse_args(argv)
 
     try:
-        report = apply_patch(args.device, args.partition_gib, args.data_gib)
+        report = apply_patch(
+            args.device,
+            args.partition_gib,
+            args.data_gib,
+            userdata_first_lba=args.userdata_first_lba,
+            userdata_last_lba=args.userdata_last_lba,
+        )
     except (PatchError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
