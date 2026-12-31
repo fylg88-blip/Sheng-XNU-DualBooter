@@ -44,6 +44,22 @@ on:
         required: true
         type: string
         default: "128"
+      userdata_first_lba:
+        description: "Actual device userdata first LBA from GPT (needed for 1 TB and other non-default layouts; empty uses board.toml)"
+        type: string
+        default: ""
+      userdata_last_lba:
+        description: "Actual device userdata last LBA from GPT (needed for 1 TB and other non-default layouts; empty uses board.toml)"
+        type: string
+        default: ""
+      stock_boot_url:
+        description: "Stock HyperOS boot.img URL (empty uses firmware cache under device/.cache/firmware)"
+        type: string
+        default: ""
+      stock_boot_sha256:
+        description: "Expected SHA-256 of stock_boot_url (required when stock_boot_url is set)"
+        type: string
+        default: ""
       unique_chip_id:
         description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
         type: string
@@ -66,7 +82,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -160,6 +176,8 @@ jobs:
         env:
           MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
           INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
+          USERDATA_FIRST_LBA: ${{ inputs.userdata_first_lba }}
+          USERDATA_LAST_LBA: ${{ inputs.userdata_last_lba }}
         run: |
           if ! [[ "$MACOS_PARTITION_GIB" =~ ^[0-9]+$ ]] || [ "$MACOS_PARTITION_GIB" -lt 64 ]; then
             echo "::error::macos_partition_gib must be an integer >= 64 GiB, got '$MACOS_PARTITION_GIB'" >&2
@@ -170,6 +188,13 @@ jobs:
                 --github-output "$GITHUB_OUTPUT")
           if [ -n "$INPUT_DATA_GIB" ]; then
             args+=(--data-gib "$INPUT_DATA_GIB")
+          fi
+          if [ -n "$USERDATA_FIRST_LBA" ] || [ -n "$USERDATA_LAST_LBA" ]; then
+            if ! [[ "$USERDATA_FIRST_LBA" =~ ^[0-9]+$ ]] || ! [[ "$USERDATA_LAST_LBA" =~ ^[0-9]+$ ]]; then
+              echo "::error::userdata_first_lba and userdata_last_lba must both be non-negative integers" >&2
+              exit 1
+            fi
+            args+=(--userdata-first-lba "$USERDATA_FIRST_LBA" --userdata-last-lba "$USERDATA_LAST_LBA")
           fi
           python3 tools/patch_unixnu_sheng.py "${args[@]}"
 
@@ -193,17 +218,120 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+
+          # Homebrew no longer publishes macOS Intel bottles for LLVM or lld, so building
+          # them from source takes hours. Install prebuilt osx-64 packages from
+          # conda-forge, build mtools from GNU source, and use the prebuilt ipsw.
+          MAMBA_ROOT="$HOME/mamba-root"
+          mkdir -p "$MAMBA_ROOT"
+          if [ ! -x "$HOME/micromamba" ]; then
+            curl -fsSL -o "$HOME/micromamba" "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64"
+            chmod +x "$HOME/micromamba"
+          fi
+          export MAMBA_ROOT_PREFIX="$MAMBA_ROOT"
+          "$HOME/micromamba" create -y -p "$HOME/llvm-toolchain" -c conda-forge --override-channels \
+            'llvm-tools=23.1.7' 'clang=23.1.7' 'lld=23.1.7' 'dtc=1.7.2' 'bison=3.8.2' 'flex=2.6.4' 'unifdef=2.12' 'glslang=16.7.0'
+          CONDA_PREFIX="$HOME/llvm-toolchain"
+
+          MTOOLS_DIR="$HOME/mtools-src"
+          mkdir -p "$MTOOLS_DIR" "$HOME/mtools"
+          curl -fsSL -o "$HOME/mtools.tar.gz" "https://ftp.gnu.org/gnu/mtools/mtools-4.0.51.tar.gz"
+          tar -xzf "$HOME/mtools.tar.gz" -C "$MTOOLS_DIR" --strip-components=1
+          (cd "$MTOOLS_DIR" && ./configure --prefix="$HOME/mtools" --disable-floppyd --disable-xattr >/dev/null && make -j4 >/dev/null && make install >/dev/null)
+
+          IPSW_DIR="$HOME/ipsw"
+          mkdir -p "$IPSW_DIR"
+          curl -fsSL -o "$HOME/ipsw.tar.gz" "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz"
+          tar -xzf "$HOME/ipsw.tar.gz" -C "$IPSW_DIR"
+          IPSW_BIN="$(find "$IPSW_DIR" -type f -name ipsw | head -n 1 || true)"
+          [ -n "$IPSW_BIN" ] || { echo "ipsw binary not found under $IPSW_DIR" >&2; exit 1; }
+          chmod +x "$IPSW_BIN"
+
+          LLVM_PREFIX=/usr/local/opt/llvm
+          LLD_PREFIX=/usr/local/opt/lld
+          sudo mkdir -p "$LLVM_PREFIX/bin" "$LLD_PREFIX/bin"
+          sudo chown -R "$(id -un)" "$LLVM_PREFIX" "$LLD_PREFIX"
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
+          TOOLBIN="$(pwd)/toolbin"
+          mkdir -p "$TOOLBIN"
+
+          link_llvm_tool() {
+            name="$1"
+            dest="$2"
+            for cand in "$CONDA_PREFIX/bin/$name" "$CONDA_PREFIX/bin/$name-23"; do
+              if [ -x "$cand" ]; then
+                ln -sf "$cand" "$dest/$name"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          # Keep Xcode clang as the kernel compiler: conda clang is not put on PATH.
+          CLANG_SRC=""
+          for cand in "$CONDA_PREFIX/bin/clang-23" "$CONDA_PREFIX/bin/clang"; do
+            if [ -x "$cand" ]; then
+              CLANG_SRC="$cand"
+              break
+            fi
+          done
+          [ -n "$CLANG_SRC" ] || { echo "no conda clang binary found" >&2; ls "$CONDA_PREFIX/bin" >&2; exit 1; }
+          ln -sf "$CLANG_SRC" "$LLVM_PREFIX/bin/clang"
+
+          # Link every llvm-* tool, stripping conda's -23 suffix. Later build stages use
+          # tools beyond the UEFI set (for example llvm-readelf when patching the payload).
+          for f in "$CONDA_PREFIX/bin/"llvm-*; do
+            [ -x "$f" ] || continue
+            tool_name="$(basename "$f")"
+            tool_name="${tool_name%-23}"
+            ln -sf "$f" "$LLVM_PREFIX/bin/$tool_name"
+            ln -sf "$f" "$TOOLBIN/$tool_name"
+          done
+          for name in lld lld-link ld.lld ld64.lld wasm-ld; do
+            if [ -x "$CONDA_PREFIX/bin/$name" ]; then
+              ln -sf "$CONDA_PREFIX/bin/$name" "$LLD_PREFIX/bin/$name"
+            fi
+          done
+
+          # Some build scripts hardcode /opt/homebrew/opt; make both prefixes reachable.
+          sudo mkdir -p /opt/homebrew/opt 2>/dev/null || true
+          sudo ln -sfn "$LLVM_PREFIX" /opt/homebrew/opt/llvm 2>/dev/null || true
+          sudo ln -sfn "$LLD_PREFIX" /opt/homebrew/opt/lld 2>/dev/null || true
+
+          for name in bison yacc flex unifdef dtc fdtget fdtput glslang glslangValidator m4; do
+            if [ -x "$CONDA_PREFIX/bin/$name" ]; then
+              ln -sf "$CONDA_PREFIX/bin/$name" "$TOOLBIN/$name"
+            fi
+          done
+          for f in "$HOME/mtools/bin"/*; do
+            if [ -x "$f" ]; then
+              ln -sf "$f" "$TOOLBIN/$(basename "$f")"
+            fi
+          done
+          ln -sf "$IPSW_BIN" "$TOOLBIN/ipsw"
+
+          # Build scripts call `brew --prefix llvm`/`lld`; return the compatible prefixes.
+          cat > "$TOOLBIN/brew" <<'SH'
+          #!/bin/sh
+          if [ "$#" -eq 2 ] && [ "$1" = "--prefix" ]; then
+            case "$2" in
+              llvm) echo /usr/local/opt/llvm; exit 0 ;;
+              lld) echo /usr/local/opt/lld; exit 0 ;;
+            esac
+          fi
+          exec /usr/local/bin/brew "$@"
+          SH
+          chmod +x "$TOOLBIN/brew"
+
+          {
+            echo "$TOOLBIN"
+            echo "$HOME/.cargo/bin"
+          } >> "$GITHUB_PATH"
+
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
@@ -227,16 +355,22 @@ jobs:
           rustup default "$RUST_CHANNEL"
 
           # Fail fast, naming the tool, before building.
+          export PATH="$TOOLBIN:$PATH"
           ok=1
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd; do
+          for t in xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd bison flex glslangValidator; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
-          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+          for t in llvm-as llvm-nm llvm-objcopy llvm-objdump llvm-ar llvm-rc llvm-lib llvm-readelf llvm-size llvm-mc; do
+            command -v "$t" >/dev/null || { echo "missing LLVM tool on PATH: $t"; ok=0; }
+          done
+          for t in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
           done
-          [ "$ok" = 1 ]
-
+          [ "$ok" = 1 ] || exit 1
+          "$TOOLCHAIN_DIR/clang" --version
+          "$LLVM_PREFIX/bin/llvm-as" --version
+          "$TOOLCHAIN_DIR/lld-link" --version
       - name: platform seed
         id: seed-key
         env:
@@ -367,18 +501,49 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
             ${{ steps.refs.outputs.work_dir }}/package.manifest.json
 
+      - name: fetch stock HyperOS boot image
+        id: stock
+        env:
+          STOCK_BOOT_URL: ${{ inputs.stock_boot_url }}
+          STOCK_BOOT_SHA256: ${{ inputs.stock_boot_sha256 }}
+        run: |
+          mkdir -p stock
+          if [ -n "$STOCK_BOOT_URL" ]; then
+            [ -n "$STOCK_BOOT_SHA256" ] || { echo "::error::stock_boot_sha256 is required when stock_boot_url is set" >&2; exit 1; }
+            curl -fL --retry 4 --retry-delay 3 --max-time 900 -o stock/boot.img "$STOCK_BOOT_URL"
+            echo "$STOCK_BOOT_SHA256  stock/boot.img" | shasum -a 256 -c -
+            STOCK_BOOT="$(pwd)/stock/boot.img"
+          else
+            STOCK_BOOT="$(pwd)/device/.cache/firmware/sheng/porting-inputs/boot.img"
+            if [ ! -f "$STOCK_BOOT" ]; then
+              FOUND=$(find device/.cache/firmware -name boot.img -print -quit 2>/dev/null || true)
+              [ -n "$FOUND" ] && STOCK_BOOT="$(pwd)/$FOUND"
+            fi
+            [ -f "$STOCK_BOOT" ] || { echo "stock boot.img not found under device/.cache/firmware; supply stock_boot_url" >&2; exit 1; }
+          fi
+          python3 - "$STOCK_BOOT" <<'PY'
+          import struct, sys
+          p = sys.argv[1]
+          d = open(p, 'rb').read()
+          if d[:8] != b'ANDROID!':
+              raise SystemExit(f'{p}: not an Android boot image')
+          ks, rs, osv, hs = struct.unpack_from('<4I', d, 8)
+          ver = struct.unpack_from('<I', d, 40)[0]
+          print(f'stock boot: {p} bytes={len(d)} kernel={ks} ramdisk={rs} header_bytes={hs} version={ver}')
+          if ver != 4 or hs != 1584 or rs != 0:
+              raise SystemExit('this DualBooter packer requires sheng Android boot v4 with an empty boot ramdisk (ramdisk=0)')
+          PY
+          echo "stock_boot=$STOCK_BOOT" >> "$GITHUB_OUTPUT"
+
       - name: build dual-boot boot images
         id: dualboot
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
           PATCH_REPORT: ${{ runner.temp }}/unixnu-patch.json
+          STOCK_BOOT: ${{ steps.stock.outputs.stock_boot }}
         run: |
-          STOCK_BOOT="device/.cache/firmware/sheng/porting-inputs/boot.img"
-          if [ ! -f "$STOCK_BOOT" ]; then
-            STOCK_BOOT=$(find device/.cache/firmware -name boot.img -print -quit 2>/dev/null || true)
-          fi
-          [ -f "$STOCK_BOOT" ] || { echo "stock boot.img not found under device/.cache/firmware" >&2; exit 1; }
-          LLVM_BIN="$(brew --prefix llvm)/bin"
+          [ -f "$STOCK_BOOT" ] || { echo "stock boot image not prepared" >&2; exit 1; }
+          LLVM_BIN="/usr/local/opt/llvm/bin"
           make -C . selector LLVM_BIN="$LLVM_BIN" AARCH64_CC="$LLVM_BIN/clang"
           python3 tools/build_dualboot_images.py \
             --boot-dir "$WORK_DIR/boot" \
