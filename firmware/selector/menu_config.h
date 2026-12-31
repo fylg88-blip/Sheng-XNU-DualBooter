@@ -10,7 +10,7 @@
 #define FB_STRIDE	(FB_WIDTH * 4)
 
 /* Auto-boot timeout and input polling interval. */
-#define MENU_TIMEOUT_SEC	5
+#define MENU_TIMEOUT_SEC	20
 #define MENU_POLL_US		15000
 
 #endif
