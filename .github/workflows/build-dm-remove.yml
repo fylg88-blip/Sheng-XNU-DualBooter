@@ -1,0 +1,27 @@
+name: build-dm-remove
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static ARM64 dm-remove helper
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          mkdir -p out
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror tools/dm-remove.c -o out/dm-remove
+          file out/dm-remove
+          file -b out/dm-remove | grep -Eq 'ARM aarch64.*statically linked'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dm-remove
+          path: out/dm-remove
+          if-no-files-found: error
+          retention-days: 1
